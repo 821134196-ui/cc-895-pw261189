@@ -1,0 +1,17 @@
+{
+  "name": "versioned-graph-store",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "带边版本的本地图存储：范围查询、入边索引、跨越索引重建的确定游标、版本 GC 与一致性验证台",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "dev": "node --watch src/server.mjs",
+    "test": "node --test test/graph-store.test.mjs",
+    "verify": "node src/run-verify.mjs"
+  },
+  "license": "MIT"
+}

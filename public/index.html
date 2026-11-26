@@ -1,0 +1,294 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>版本化图存储操作台 · MVCC Graph Store</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🕸️</text></svg>" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">🕸️</span>
+      <div>
+        <h1>版本化图存储操作台</h1>
+        <p class="subtitle">带边版本 · 范围查询 · 入边索引 · 跨越索引重建的确定游标 · 版本 GC</p>
+      </div>
+    </div>
+    <div class="stat-chips" id="statChips">
+      <span class="chip" title="全局提交序号">seq <b id="stSeq">–</b></span>
+      <span class="chip" title="当前索引代（重建 +1）">indexGen <b id="stGen">–</b></span>
+      <span class="chip ok">顶点 <b id="stVertices">–</b></span>
+      <span class="chip ok">活边 <b id="stEdges">–</b></span>
+      <span class="chip warn" title="所有版本链保留的版本总数">保留版本 <b id="stVersions">–</b></span>
+      <span class="chip" title="边版本链条数（含已删未 GC）">chains <b id="stChains">–</b></span>
+      <span class="chip accent" title="打开的快照读租约">快照钉 <b id="stPins">–</b></span>
+      <span class="chip">游标 <b id="stCursors">–</b></span>
+      <span class="chip" id="healthChip">health …</span>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <button class="tab active" data-tab="graph">① 图谱与边操作</button>
+    <button class="tab" data-tab="compare">② 邻接对照（索引 vs 全量扫描）</button>
+    <button class="tab" data-tab="cursor">③ 游标 × 索引重建</button>
+    <button class="tab" data-tab="gc">④ 版本链与 GC</button>
+    <button class="tab" data-tab="verify">⑤ 一致性验证 &amp; 取舍</button>
+  </nav>
+
+  <main class="content">
+
+    <!-- ================= TAB 1: GRAPH / EDGE OPS ================= -->
+    <section class="panel active" id="tab-graph">
+      <div class="grid two-col">
+        <div class="card">
+          <h2>新增 / 覆盖边</h2>
+          <p class="hint">填写已存在的 <code>id</code> 即追加一个新版本（覆盖）；不填 id 时，相同 <code>(from,label,to)</code> 也会幂等覆盖。</p>
+          <form id="edgeForm" class="form-grid">
+            <label>边 id（覆盖时填）<input name="id" placeholder="留空自动生成 / 按三元组" /></label>
+            <label>from（起点）<input name="from" list="vertexList" placeholder="alice" /></label>
+            <label>to（终点）<input name="to" list="vertexList" placeholder="bob" /></label>
+            <label>label（边类型）
+              <input name="label" list="labelList" value="follows" />
+              <datalist id="labelList"><option>follows</option><option>knows</option><option>likes</option><option>blocks</option></datalist>
+            </label>
+            <label>weight（范围查询键，数字）<input name="weight" type="number" value="50" step="1" /></label>
+            <div class="form-actions">
+              <button class="btn primary" type="submit">提交边（追加版本）</button>
+              <button class="btn ghost" type="button" id="btnRandomEdge">随机加边</button>
+            </div>
+          </form>
+
+          <div class="row-gap"></div>
+          <h3>顶点</h3>
+          <form id="vertexForm" class="inline-form">
+            <input name="id" list="vertexList" placeholder="新顶点 id" required />
+            <button class="btn" type="submit">新增顶点</button>
+          </form>
+          <div class="danger-zone">
+            <label>删除顶点（同一 seq 级联逻辑删除其全部 incident 边）
+              <div class="inline-form">
+                <select id="deleteVertexSelect"></select>
+                <button class="btn danger" id="btnDeleteVertex">删除顶点 + 级联边</button>
+              </div>
+            </label>
+          </div>
+          <div class="form-actions wrap">
+            <button class="btn" id="btnSeed">填充演示图</button>
+            <button class="btn danger-ghost" id="btnReset">清空并重置</button>
+          </div>
+          <datalist id="vertexList"></datalist>
+        </div>
+
+        <div class="card">
+          <h2>当前图谱（实时）</h2>
+          <div class="graph-wrap">
+            <svg id="graphSvg" viewBox="0 0 520 420" preserveAspectRatio="xMidYMid meet" role="img" aria-label="graph visualization"></svg>
+          </div>
+          <p class="hint">箭头表示有向边；同色为同一 label。该视图直接由 <code>/api/state</code> 的当前活边渲染。</p>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>边列表（当前版本） <span class="muted" id="edgeTableCount"></span></h2>
+        <div class="table-wrap">
+          <table class="data-table" id="edgeTable">
+            <thead><tr><th>id</th><th>from</th><th></th><th>to</th><th>label</th><th>weight</th><th>操作</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 2: COMPARE ================= -->
+    <section class="panel" id="tab-compare">
+      <div class="card">
+        <h2>邻接关系对照：入边索引 vs 全量扫描</h2>
+        <p class="hint">同一份权威数据的两条读取路径。索引可能因重建/增量维护出错，全量扫描版本链是 oracle；二者必须逐 id 相同，否则索引就在“静默漏邻居”。</p>
+        <div class="controls-bar">
+          <label>顶点
+            <select id="cmpVertex"></select>
+          </label>
+          <label>方向
+            <select id="cmpDir">
+              <option value="in" selected>in（入边索引）</option>
+              <option value="out">out（出边）</option>
+              <option value="both">both（双向）</option>
+            </select>
+          </label>
+          <label>label 过滤<input id="cmpLabel" placeholder="可选，如 follows" /></label>
+          <label>as-of seq<input id="cmpAt" type="number" placeholder="留空=当前" style="width:8rem" /></label>
+          <button class="btn primary" id="btnCompare">执行对照</button>
+          <button class="btn" id="btnCompareAll">全顶点巡检</button>
+        </div>
+        <div id="compareVerdict" class="verdict idle">尚未执行对照。选择顶点后点击“执行对照”。</div>
+        <div class="grid two-col">
+          <div class="result-col">
+            <h3>📇 按索引获得 <span class="muted" id="cmpIndexMeta"></span></h3>
+            <div class="chip-list" id="cmpIndexList"><span class="muted">–</span></div>
+          </div>
+          <div class="result-col scan">
+            <h3>🔎 全量扫描（权威） <span class="muted" id="cmpScanMeta"></span></h3>
+            <div class="chip-list" id="cmpScanList"><span class="muted">–</span></div>
+          </div>
+        </div>
+        <div class="diff-row">
+          <div><h4 class="diff missing">索引缺失（会静默漏掉）</h4><div class="chip-list" id="cmpMissing"><span class="muted">无</span></div></div>
+          <div><h4 class="diff extra">索引多余（脏索引）</h4><div class="chip-list" id="cmpExtra"><span class="muted">无</span></div></div>
+        </div>
+      </div>
+
+      <div class="card chaos-card">
+        <h2>🌪️ 连续改边下的实时对照</h2>
+        <p class="hint">开启后按间隔自动：随机增/覆盖/删边、周期性重建索引与 GC，并持续对照所选顶点（并定期全顶点巡检）。用于直观验证“连续改边不会静默漏掉邻居”。严格的万次级证明请跑第 ⑤ 页。</p>
+        <div class="controls-bar">
+          <label>间隔 ms<input id="chaosInterval" type="number" value="700" min="120" step="100" style="width:7rem" /></label>
+          <button class="btn danger" id="btnChaosToggle">开始连续改边 + 对照</button>
+          <span class="chaos-stats">
+            已执行动作 <b id="chaosOps">0</b> ·
+            对照 <b id="chaosChecks">0</b> ·
+            不匹配 <b id="chaosMismatch" class="zero">0</b> ·
+            巡检顶点 <b id="chaosSweeps">0</b>
+          </span>
+        </div>
+        <div class="chaos-log" id="chaosLog" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 3: CURSOR × REBUILD ================= -->
+    <section class="panel" id="tab-cursor">
+      <div class="grid two-col">
+        <div class="card">
+          <h2>游标实验台（操作实时图）</h2>
+          <div class="strategy-switch" id="strategySwitch">
+            <label class="strategy-opt"><input type="radio" name="strategy" value="snapshot" checked />
+              <span><b>📸 固定读快照</b><small>钉住 MVCC seq，重建/改边不影响结果；保留旧版本</small></span>
+            </label>
+            <label class="strategy-opt"><input type="radio" name="strategy" value="restart" />
+              <span><b>🔁 游标到期重启</b><small>绑定 indexGen，重建即 CURSOR_EXPIRED；不保留旧版本</small></span>
+            </label>
+          </div>
+
+          <div class="controls-bar wrap">
+            <label>查询类型
+              <select id="curKind"><option value="adjacency">邻接（走/验入边索引）</option><option value="range">范围（weight）</option></select>
+            </label>
+            <label id="curVertexWrap">顶点<select id="curVertex"></select></label>
+            <label>方向<select id="curDir"><option value="in" selected>in</option><option value="out">out</option><option value="both">both</option></select></label>
+            <label>label<input id="curLabel" placeholder="可选" /></label>
+            <label class="range-only" hidden>weight≥<input id="curMin" type="number" placeholder="0" style="width:6rem" /></label>
+            <label class="range-only" hidden>weight≤<input id="curMax" type="number" placeholder="100" style="width:6rem" /></label>
+            <label>pageSize<input id="curPageSize" type="number" value="2" min="1" max="100" style="width:5rem" /></label>
+            <button class="btn primary" id="btnCursorOpen">打开游标 / 取首页</button>
+          </div>
+
+          <div class="cursor-meta" id="cursorMeta"><span class="muted">尚未打开游标。</span></div>
+          <div class="chip-list big" id="cursorPage"></div>
+          <div class="controls-bar">
+            <button class="btn" id="btnCursorNext" disabled>下一页 ▸</button>
+            <button class="btn" id="btnCursorRestart" disabled>按协议重启</button>
+            <button class="btn" id="btnCursorCheck" disabled>校验完整性</button>
+            <button class="btn ghost" id="btnCursorClose" disabled>关闭</button>
+            <span class="spacer"></span>
+            <button class="btn warn" id="btnRebuildLive">🧱 重建索引（制造代跃迁）</button>
+          </div>
+          <div id="cursorCheckResult"></div>
+          <div class="mini-log" id="cursorLog"></div>
+        </div>
+
+        <div class="card">
+          <h2>一键脚本：旧游标跨越索引重建</h2>
+          <p class="hint">隔离数据集上的确定剧本，并排展示两种策略。可反复运行。</p>
+          <button class="btn primary" id="btnPlayDemo">▶ 播放双策略对照剧本</button>
+          <div class="demo-columns" id="demoColumns">
+            <div class="demo-col" id="demoSnap"><h3>📸 固定读快照</h3><div class="timeline"><p class="muted">点击播放…</p></div></div>
+            <div class="demo-col" id="demoRestart"><h3>🔁 到期重启</h3><div class="timeline"><p class="muted">点击播放…</p></div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 4: VERSIONS / GC ================= -->
+    <section class="panel" id="tab-gc">
+      <div class="grid two-col">
+        <div class="card">
+          <h2>保留策略与 GC</h2>
+          <p class="hint">旧版本不会无限保留：GC 以「最老有效快照 seq」与「历史窗口」的较小值为 floor 保留锚点，再叠加每条边硬上限；删除标记足够老时整链清除。过期租约/超硬上限的快照会收到确定失效码。</p>
+          <form id="configForm" class="form-grid three">
+            <label>历史窗口（commits）<input name="historyWindow" type="number" min="0" /></label>
+            <label>每边版本硬上限<input name="maxVersionsPerEdge" type="number" min="1" /></label>
+            <label>快照租约 TTL (ms)<input name="snapshotTtlMs" type="number" min="1000" step="1000" /></label>
+            <div class="form-actions"><button class="btn primary" type="submit">应用保留配置</button></div>
+          </form>
+          <div class="controls-bar">
+            <button class="btn warn" id="btnGc">立即运行 GC</button>
+            <label class="inline">对边
+              <select id="hotEdgeSelect"></select>
+            </label>
+            <label class="inline">连续覆盖次数<input id="overwriteCount" type="number" value="30" min="1" max="2000" style="width:6rem" /></label>
+            <button class="btn" id="btnOverwriteBurst">制造覆盖洪峰后 GC</button>
+          </div>
+          <div id="gcResult" class="gc-result"><span class="muted">尚未运行 GC。</span></div>
+        </div>
+
+        <div class="card">
+          <h2>边版本链</h2>
+          <div class="controls-bar">
+            <select id="versionEdgeSelect"></select>
+            <button class="btn" id="btnLoadVersions">查看版本</button>
+          </div>
+          <div class="version-timeline" id="versionTimeline"><span class="muted">选择一条边查看其 put/del 版本链。</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= TAB 5: VERIFY / TRADEOFF ================= -->
+    <section class="panel" id="tab-verify">
+      <div class="card">
+        <h2>正确性验证（带种子、可复现）</h2>
+        <div class="controls-bar">
+          <label>随机步数 iterations<input id="verifyIterations" type="number" value="500" min="20" max="3000" step="20" style="width:7rem" /></label>
+          <label>seed<input id="verifySeed" type="number" value="895" style="width:8rem" /></label>
+          <button class="btn primary" id="btnRunVerify">🧪 运行连续改边一致性验证</button>
+          <span class="muted" id="verifyElapsed"></span>
+        </div>
+        <div id="verifyHeadline"></div>
+        <div class="suite-list" id="suiteList"></div>
+      </div>
+
+      <div class="card">
+        <h2>两种取舍的量化对照</h2>
+        <div class="table-wrap"><table class="data-table tradeoff-table" id="tradeoffTable"><thead></thead><tbody></tbody></table></div>
+        <p class="hint" id="tradeoffNote"></p>
+      </div>
+
+      <div class="grid two-col">
+        <div class="card tradeoff-card snapshot">
+          <h3>📸 固定读快照</h3>
+          <ul>
+            <li><b>确定性最强：</b>整个翻页流严格等于打开时的 MVCC seq，索引重建、继续写入、覆盖、级联删除都不改变结果。</li>
+            <li><b>客户端最简单：</b>顺序翻页即可，无需理解重建。</li>
+            <li><b>代价是保留：</b>最老活跃快照之后的版本不能回收；长事务 + 高频覆盖会推高版本数与读放大。</li>
+            <li><b>有界化：</b>快照租约 TTL + 每链硬上限；租约过期或版本被回收时返回确定的 <code>SNAPSHOT_EXPIRED / SNAPSHOT_RECLAIMED</code>，客户端转为重启，而不是读到错误/缺失数据。</li>
+            <li><b>适用：</b>需要可重复读、对账、导出、跨重建的稳定深分页。</li>
+          </ul>
+        </div>
+        <div class="card tradeoff-card restart">
+          <h3>🔁 游标到期 + 重启</h3>
+          <ul>
+            <li><b>零旧版本保留：</b>游标只携带 indexGen，不钉 seq；GC 始终积极，存储增长有硬上界。</li>
+            <li><b>确定的失效协议：</b>一旦跨越索引重建，下一页得到 <code>CURSOR_EXPIRED / INDEX_REBUILT</code>，绝不是静默错乱。</li>
+            <li><b>读到最新：</b>重启后反映新状态，陈旧度最低。</li>
+            <li><b>代价在客户端：</b>必须实现重试；从头重启 + 按 edge id 去重是 at-least-once，会重复投递但不遗漏，静止后收敛到与全量扫描完全一致。</li>
+            <li><b>键集续点的坑：</b>若用 resumeAfter 从中间续，排序键（如 weight）被覆盖移动、或在游标后方插入更小 id，都可能跳过；键不可变/单调时才安全，否则应从头重启或改用固定快照。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toastHost" class="toast-host"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>
